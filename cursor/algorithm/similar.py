@@ -6,8 +6,10 @@ of the METRICS. search() returns the distances, the normalised candidates as the
 compared (turned onto the query when rotation is ignored, reversed when direction is
 ignored) and the ranking.
 
-alignment() and apply() reproduce that normalisation for the full-resolution points of a
-candidate, so a plot can stack the matches exactly the way the search aligned them.
+alignment() reproduces that normalisation for the full-resolution points of a candidate.
+Alignment.apply() gives them in the normalised frame the search compared in,
+Alignment.onto() lays them onto the drawing where it was drawn (Result.anchor), so a plot
+can stack the matches on the stroke itself.
 
 Taken from mouse-logger-hyprland/src/mouse_logger/strokes.py.
 """
@@ -196,6 +198,22 @@ METRICS: dict[str, Metric] = {
 }
 
 
+@dataclass(frozen=True)
+class Anchor:
+    """Where the drawing sits in its own coordinates: the centre and size the normalisation took away."""
+
+    centre: tuple[float, float]
+    scale: float
+
+
+def anchor(query_pts: np.ndarray, n: int, inv: Invariance) -> Anchor:
+    q = resample(query_pts, n)
+    c = q.mean(axis=0)
+    d = q - c
+    r = float(np.sqrt((d * d).sum())) if inv.size else 1.0
+    return Anchor((float(c[0]), float(c[1])), r if r > 0 else 1.0)
+
+
 @dataclass
 class Result:
     dist: np.ndarray
@@ -203,6 +221,7 @@ class Result:
     query: np.ndarray
     order: np.ndarray
     reversed: np.ndarray
+    anchor: Anchor
 
 
 def search(metric: str, query_pts: np.ndarray, cands: np.ndarray, inv: Invariance) -> Result:
@@ -224,7 +243,7 @@ def search(metric: str, query_pts: np.ndarray, cands: np.ndarray, inv: Invarianc
         d = np.where(swap, d2, d)
         c1 = np.where(swap[:, None, None], c2, c1)
     d = np.where(np.isfinite(d), d, np.inf)
-    return Result(d, c1, q, np.argsort(d, kind="stable"), swap)
+    return Result(d, c1, q, np.argsort(d, kind="stable"), swap, anchor(query_pts, n, inv))
 
 
 @dataclass(frozen=True)
@@ -237,15 +256,25 @@ class Alignment:
     reversed: bool
     keep_position: bool
 
-    def apply(self, points: np.ndarray) -> np.ndarray:
-        """Map raw points of the candidate (any resolution) into the frame of Result.cand."""
+    def _turned(self, points: np.ndarray) -> np.ndarray:
         pts = np.asarray(points, dtype=float).reshape(-1, 2)
         if self.reversed:
             pts = pts[::-1]
         d = (pts - self.centre) / self.scale
         cos, sin = np.cos(self.angle), np.sin(self.angle)
-        turned = np.column_stack([d[:, 0] * cos - d[:, 1] * sin, d[:, 0] * sin + d[:, 1] * cos])
-        return turned + (self.centre if self.keep_position else 0.0)
+        return np.column_stack([d[:, 0] * cos - d[:, 1] * sin, d[:, 0] * sin + d[:, 1] * cos])
+
+    def apply(self, points: np.ndarray) -> np.ndarray:
+        """Map raw points of the candidate (any resolution) into the frame of Result.cand."""
+        return self._turned(points) + (self.centre if self.keep_position else 0.0)
+
+    def onto(self, points: np.ndarray, target: Anchor) -> np.ndarray:
+        """Lay raw points of the candidate onto the drawing, in the drawing's own coordinates.
+
+        The candidate takes the drawing's size and centre where the search ignored size and
+        position, and keeps its own where it did not.
+        """
+        return self._turned(points) * target.scale + (self.centre if self.keep_position else target.centre)
 
 
 def alignment(points: np.ndarray, query: np.ndarray, inv: Invariance, reversed: bool = False) -> Alignment:

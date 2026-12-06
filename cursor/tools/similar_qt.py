@@ -46,6 +46,8 @@ DEFAULT_MIN_POINTS = 50
 ZOOM_STEP = 1.25
 ZOOM_RANGE = (0.05, 40.0)
 DEBOUNCE_MS = 300
+GUIDE_COLOR = QColor(225, 70, 30, 200)
+GUIDE_WIDTH = 1.4
 
 
 class RangeSlider(QWidget):
@@ -214,6 +216,7 @@ class SheetPreview(QWidget):
         self.set_sheet(sheet_w, sheet_h, plot_x, plot_y, plot_w, plot_h)
         self.setMinimumSize(500, 360)
         self.items: list[tuple[QColor, QPainterPath]] = []
+        self.guide: QPainterPath | None = None
         self.alpha = 255
         self.message = ""
         self.zoom = 1.0
@@ -226,6 +229,16 @@ class SheetPreview(QWidget):
     ) -> None:
         self.sheet_w, self.sheet_h = sheet_w, sheet_h
         self.plot_x, self.plot_y, self.plot_w, self.plot_h = plot_x, plot_y, plot_w, plot_h
+        self.update()
+
+    def set_guide(self, points) -> None:
+        """A thin reference line in plot-area millimetres drawn over the collection, or None for none."""
+        if points is None or len(points) < 2:
+            self.guide = None
+        else:
+            self.guide = QPainterPath(QPointF(float(points[0][0]), float(points[0][1])))
+            for x, y in points[1:]:
+                self.guide.lineTo(float(x), float(y))
         self.update()
 
     def show_collection(self, collection, alpha: int = 255) -> None:
@@ -277,6 +290,14 @@ class SheetPreview(QWidget):
             pen.setCosmetic(True)
             p.setPen(pen)
             p.drawPath(painter_path)
+        if self.guide is not None:
+            pen = QPen(GUIDE_COLOR, GUIDE_WIDTH)
+            pen.setCosmetic(True)
+            pen.setCapStyle(Qt.RoundCap)
+            pen.setJoinStyle(Qt.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(self.guide)
         p.restore()
 
         p.setPen(QColor(80, 80, 80))
@@ -332,9 +353,12 @@ def fit_box(pts: np.ndarray, box: QRectF) -> np.ndarray:
 class Tile(QWidget):
     picked = pyqtSignal(int)
 
-    def __init__(self, index: int, line: lines.Line, shape=None, overlay=None, caption: str | None = None):
+    def __init__(
+        self, index: int, line: lines.Line, shape=None, overlay=None, caption: str | None = None, stretch: float = 1.0
+    ):
         super().__init__()
         self.index, self.line = index, line
+        self.stretch = stretch
         self.points = np.asarray(line.points, dtype=float)
         self.shape = self.points if shape is None else np.asarray(shape, dtype=float)
         self.overlay = overlay
@@ -366,6 +390,11 @@ class Tile(QWidget):
             self.excluded = excluded
             self.update()
 
+    def set_stretch(self, stretch: float) -> None:
+        if stretch != self.stretch:
+            self.stretch = stretch
+            self.update()
+
     def enterEvent(self, event):
         self.hover = True
         self.update()
@@ -392,10 +421,11 @@ class Tile(QWidget):
         if len(self.shape) >= 2:
             box = QRectF(10, 10, THUMB - 20, THUMB - 20)
             p.setBrush(Qt.NoBrush)
+            wide = (self.stretch, 1.0)
             if self.overlay is None:
-                pts = fit_box(self.shape, box)
+                pts = fit_box(self.shape * wide, box)
             else:
-                both = fit_box(np.concatenate([self.shape, self.overlay]), box)
+                both = fit_box(np.concatenate([self.shape, self.overlay]) * wide, box)
                 pts, ghost = both[: len(self.shape)], both[len(self.shape) :]
                 faint = QColor(hi)
                 faint.setAlpha(110)
@@ -510,12 +540,20 @@ class Tiles(QWidget):
         layout.addWidget(self.label)
         layout.addWidget(scroll, 1)
         self.tiles: list[Tile] = []
+        self.stretch = 1.0
 
     def show_lines(self, shown: list, label: str, shapes=None, overlay=None, captions=None) -> None:
         while self.flow.count():
             self.flow.takeAt(0).widget().deleteLater()
         self.tiles = [
-            Tile(i, line, None if shapes is None else shapes[i], overlay, None if captions is None else captions[i])
+            Tile(
+                i,
+                line,
+                None if shapes is None else shapes[i],
+                overlay,
+                None if captions is None else captions[i],
+                self.stretch,
+            )
             for i, line in enumerate(shown)
         ]
         for tile in self.tiles:
@@ -531,9 +569,18 @@ class Tiles(QWidget):
         for tile in self.tiles:
             tile.set_excluded(tile.line.id in ids)
 
+    def set_stretch(self, stretch: float) -> None:
+        """Draw the shapes this much wider than tall, for coordinates that are fractions of a non-square frame."""
+        self.stretch = stretch
+        for tile in self.tiles:
+            tile.set_stretch(stretch)
+
 
 class Canvas(QWidget):
-    """A 16:9 frame to draw one stroke in. `drawn` fires on release with the stroke in `query`."""
+    """A frame to draw one stroke in, 16:9 unless set_aspect says otherwise.
+
+    `drawn` fires on release with the stroke in `query`, as fractions of the frame's width and height.
+    """
 
     drawn = pyqtSignal()
 
@@ -541,12 +588,17 @@ class Canvas(QWidget):
         super().__init__()
         self.stroke: list[tuple[float, float]] = []
         self.query: np.ndarray | None = None
+        self.aspect = SCREEN_ASPECT
         self.setMinimumSize(240, 135)
         self.setCursor(Qt.CrossCursor)
 
+    def set_aspect(self, height_over_width: float) -> None:
+        self.aspect = height_over_width
+        self.update()
+
     def frame(self) -> QRectF:
-        width = min(self.width() - 8, (self.height() - 8) / SCREEN_ASPECT)
-        height = width * SCREEN_ASPECT
+        width = min(self.width() - 8, (self.height() - 8) / self.aspect)
+        height = width * self.aspect
         return QRectF((self.width() - width) / 2, (self.height() - height) / 2, width, height)
 
     def _normalised(self, pos) -> tuple[float, float]:
@@ -611,7 +663,7 @@ class SimilarPanel(QGroupBox):
     changed = pyqtSignal()
     cleared = pyqtSignal()
 
-    def __init__(self, candidates: int = SIMILAR_CANDIDATES):
+    def __init__(self, candidates: int = SIMILAR_CANDIDATES, ignore: similar.Invariance | None = None):
         super().__init__("Find similar")
         self.timer = QTimer(self, singleShot=True, interval=DEBOUNCE_MS, timeout=self.changed.emit)
         self.canvas = Canvas()
@@ -621,7 +673,7 @@ class SimilarPanel(QGroupBox):
             self.metric.addItem(metric.label, key)
             self.metric.setItemData(self.metric.count() - 1, metric.about, Qt.ToolTipRole)
         self.metric.currentIndexChanged.connect(self.changed.emit)
-        defaults = similar.Invariance()
+        defaults = ignore or similar.Invariance()
         self.ignore = {
             name: QCheckBox(name, checked=getattr(defaults, name))
             for name in ("position", "size", "rotation", "direction")

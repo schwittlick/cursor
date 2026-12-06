@@ -81,3 +81,39 @@ def test_keep_position_adds_the_centroid_back():
     al = similar.alignment(raw, q, inv)
     assert al.keep_position
     assert np.allclose(al.apply(similar.resample(raw, 16)), q, atol=1e-9)
+
+
+def _on_the_drawing(inv, raw, drawing):
+    n = 64
+    result = similar.search("shape", drawing, np.stack([similar.resample(raw, n)]), inv)
+    al = similar.alignment(raw, result.query, inv, reversed=bool(result.reversed[0]))
+    return al.onto(raw, result.anchor), result
+
+
+def test_onto_lays_a_moved_scaled_turned_copy_back_on_the_drawing():
+    drawing = _curve() * 0.05 + np.array([0.3, 0.6])
+    raw = _turn(drawing, 1.1) * 4 + np.array([7.0, -2.0])
+    inv = similar.Invariance(position=True, size=True, rotation=True, direction=False)
+    placed, result = _on_the_drawing(inv, raw, drawing)
+    assert np.allclose(placed, drawing, atol=1e-3)
+    assert np.allclose(result.anchor.centre, similar.resample(drawing, 64).mean(axis=0))
+
+
+def test_onto_reversed_copy_runs_in_the_drawing_direction():
+    drawing = _curve() * 0.05 + np.array([0.3, 0.6])
+    inv = similar.Invariance(direction=True)
+    placed, _ = _on_the_drawing(inv, drawing[::-1] * 2 + 1, drawing)
+    assert np.allclose(placed, drawing, atol=1e-3)
+
+
+def test_onto_keeps_own_place_and_size_when_they_are_not_ignored():
+    drawing = _curve() * 0.05 + np.array([0.3, 0.6])
+    raw = _curve() * 0.08 + np.array([0.5, 0.2])
+    kept_place, _ = _on_the_drawing(similar.Invariance(position=False, size=True), raw, drawing)
+    assert np.allclose(kept_place.mean(axis=0), raw.mean(axis=0), atol=5e-3)
+    assert np.isclose(np.ptp(kept_place, axis=0)[0], np.ptp(drawing, axis=0)[0], rtol=0.02)
+    kept_size, _ = _on_the_drawing(similar.Invariance(position=True, size=False), raw, drawing)
+    assert np.allclose(kept_size.mean(axis=0), drawing.mean(axis=0), atol=5e-3)
+    assert np.isclose(np.ptp(kept_size, axis=0)[0], np.ptp(raw, axis=0)[0], rtol=0.02)
+    untouched, _ = _on_the_drawing(similar.Invariance(position=False, size=False), raw, drawing)
+    assert np.allclose(untouched, raw, atol=1e-9)
