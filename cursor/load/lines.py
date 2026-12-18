@@ -4,7 +4,7 @@ A Line is one recorded path with its points in screen-normalised coordinates and
 metrics and labels the fountain knows about it. METRICS names the filter parameters a
 GUI exposes as range sliders, SORTS the orderings. candidates() fetches a resampled
 population for cursor.algorithm.similar, fetch_ids() the full-resolution points of
-chosen lines.
+chosen lines, fetch_checked() the same for ids kept from an earlier search.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from cursor.load.fountain import DEFAULT_URL, Frame, _config_url, decode_frame
 FOUNTAIN = (os.environ.get("CURSOR_FOUNTAIN_URL") or _config_url() or DEFAULT_URL).rstrip("/")
 SIMILAR_POINTS = 64
 ID_CHUNK = 400
+START_WINDOW_NS = 1_000_000
 
 METRICS = {
     "n_points": ("min_points", "max_points", "points"),
@@ -102,6 +103,33 @@ def fetch_ids(ids: list[int], url: str = FOUNTAIN) -> dict[int, Line]:
         params = {"ids": ",".join(map(str, chunk)), "limit": len(chunk), "format": "json", "fields": "xy"}
         for line in _lines(_get("/paths", params, url, timeout=120)):
             out[line.id] = line
+    return out
+
+
+def _seconds(ns: int) -> str:
+    return f"{ns // 10**9}.{ns % 10**9:09d}"
+
+
+def fetch_started(t0_ns: int, url: str = FOUNTAIN) -> Line | None:
+    """The full-resolution line that started at t0_ns, under whatever id it has now."""
+    window = {"since": _seconds(t0_ns - START_WINDOW_NS), "until": _seconds(t0_ns + START_WINDOW_NS)}
+    found = _lines(_get("/paths", {**window, "format": "json", "fields": "xy"}, url))
+    return next((line for line in found if line.info.get("t0_ns") == t0_ns), None)
+
+
+def fetch_checked(started: dict[int, int], url: str = FOUNTAIN) -> dict[int, Line]:
+    """Full-resolution lines by id, each confirmed by the start time (t0_ns) it was found with.
+
+    The fountain numbers the strokes of the running day by position and files them under a
+    new id once the day is complete, so an id kept from an earlier search can name another
+    stroke by now. Such a line is looked up by its start time and returned under the id it
+    was asked for; one that cannot be found is left out.
+    """
+    out = {i: line for i, line in fetch_ids(list(started), url).items() if line.info.get("t0_ns") == started[i]}
+    for path_id in sorted(started.keys() - out.keys()):
+        line = fetch_started(started[path_id], url)
+        if line is not None:
+            out[path_id] = line
     return out
 
 

@@ -1,10 +1,10 @@
 """Qt widgets shared by compositions that browse the data fountain and search it by drawing.
 
 FilterPanel narrows the population with range sliders and combos and reports the query
-dict the fountain understands. SimilarPanel holds the drawing canvas and the search
-settings, Searcher runs cursor.algorithm.similar against a cached candidate set in a
-worker thread, Tiles shows the matches as thumbnails, SheetPreview draws a Collection on
-a sheet with zoom and pan.
+dict the fountain understands. SimilarPanel holds the drawing canvas, for one stroke or
+several, and the search settings. Searcher runs cursor.algorithm.similar against a cached
+candidate set in a worker thread, Tiles shows the matches as thumbnails, SheetPreview
+draws a Collection on a sheet with zoom and pan.
 """
 
 from __future__ import annotations
@@ -46,6 +46,7 @@ DEFAULT_MIN_POINTS = 50
 ZOOM_STEP = 1.25
 ZOOM_RANGE = (0.05, 40.0)
 DEBOUNCE_MS = 300
+MIN_STROKE_EXTENT = 0.005
 GUIDE_COLOR = QColor(225, 70, 30, 200)
 GUIDE_WIDTH = 1.4
 
@@ -216,8 +217,9 @@ class SheetPreview(QWidget):
         self.set_sheet(sheet_w, sheet_h, plot_x, plot_y, plot_w, plot_h)
         self.setMinimumSize(500, 360)
         self.items: list[tuple[QColor, QPainterPath]] = []
-        self.guide: QPainterPath | None = None
+        self.guides: list[QPainterPath] = []
         self.alpha = 255
+        self.monochrome = False
         self.message = ""
         self.zoom = 1.0
         self.pan = QPointF(0, 0)
@@ -231,15 +233,21 @@ class SheetPreview(QWidget):
         self.plot_x, self.plot_y, self.plot_w, self.plot_h = plot_x, plot_y, plot_w, plot_h
         self.update()
 
-    def set_guide(self, points) -> None:
-        """A thin reference line in plot-area millimetres drawn over the collection, or None for none."""
-        if points is None or len(points) < 2:
-            self.guide = None
-        else:
-            self.guide = QPainterPath(QPointF(float(points[0][0]), float(points[0][1])))
+    def set_guides(self, guides) -> None:
+        """Thin reference lines in plot-area millimetres drawn over the collection, an empty list for none."""
+        self.guides = []
+        for points in guides:
+            if points is None or len(points) < 2:
+                continue
+            guide = QPainterPath(QPointF(float(points[0][0]), float(points[0][1])))
             for x, y in points[1:]:
-                self.guide.lineTo(float(x), float(y))
+                guide.lineTo(float(x), float(y))
+            self.guides.append(guide)
         self.update()
+
+    def set_guide(self, points) -> None:
+        """One such reference line, or None for none."""
+        self.set_guides([] if points is None else [points])
 
     def show_collection(self, collection, alpha: int = 255) -> None:
         self.items = []
@@ -254,6 +262,11 @@ class SheetPreview(QWidget):
             color = QColor(*path.properties.get(Property.COLOR, (0, 0, 0)))
             self.items.append((color, painter_path))
         self.message = ""
+        self.update()
+
+    def set_monochrome(self, monochrome: bool) -> None:
+        """Draw every path in black, whatever colour it carries."""
+        self.monochrome = monochrome
         self.update()
 
     def show_message(self, message: str, clear: bool = False) -> None:
@@ -284,20 +297,21 @@ class SheetPreview(QWidget):
         p.drawRect(QRectF(self.plot_x, self.plot_y, self.plot_w, self.plot_h))
         p.translate(self.plot_x, self.plot_y)
         for color, painter_path in self.items:
-            color = QColor(color)
+            color = QColor(0, 0, 0) if self.monochrome else QColor(color)
             color.setAlpha(self.alpha)
             pen = QPen(color)
             pen.setCosmetic(True)
             p.setPen(pen)
             p.drawPath(painter_path)
-        if self.guide is not None:
+        if self.guides:
             pen = QPen(GUIDE_COLOR, GUIDE_WIDTH)
             pen.setCosmetic(True)
             pen.setCapStyle(Qt.RoundCap)
             pen.setJoinStyle(Qt.RoundJoin)
             p.setPen(pen)
             p.setBrush(Qt.NoBrush)
-            p.drawPath(self.guide)
+            for guide in self.guides:
+                p.drawPath(guide)
         p.restore()
 
         p.setPen(QColor(80, 80, 80))
@@ -577,23 +591,41 @@ class Tiles(QWidget):
 
 
 class Canvas(QWidget):
-    """A frame to draw one stroke in, 16:9 unless set_aspect says otherwise.
+    """A frame to draw in, 16:9 unless set_aspect says otherwise.
 
-    `drawn` fires on release with the stroke in `query`, as fractions of the frame's width and height.
+    With `strokes` 1 a new stroke replaces the one before; with more, each new stroke is
+    added until that many are there. `drawn` fires on release. `queries` holds the strokes
+    in the order drawn and `query` the latest, as fractions of the frame's width and height.
     """
 
     drawn = pyqtSignal()
 
-    def __init__(self):
+    def __init__(self, strokes: int = 1):
         super().__init__()
+        self.limit = max(1, strokes)
+        self.queries: list[np.ndarray] = []
         self.stroke: list[tuple[float, float]] = []
-        self.query: np.ndarray | None = None
+        self.colours: list[QColor] = []
+        self.labels: list[str] = []
         self.aspect = SCREEN_ASPECT
         self.setMinimumSize(240, 135)
         self.setCursor(Qt.CrossCursor)
 
+    @property
+    def query(self) -> np.ndarray | None:
+        return self.queries[-1] if self.queries else None
+
+    @property
+    def full(self) -> bool:
+        return self.limit > 1 and len(self.queries) >= self.limit
+
     def set_aspect(self, height_over_width: float) -> None:
         self.aspect = height_over_width
+        self.update()
+
+    def set_colours(self, colours: list[QColor], labels: list[str] | None = None) -> None:
+        """A colour and a label per stroke in the order drawn. Strokes past the list are plain."""
+        self.colours, self.labels = list(colours), list(labels or [])
         self.update()
 
     def frame(self) -> QRectF:
@@ -605,18 +637,43 @@ class Canvas(QWidget):
         r = self.frame()
         return ((pos.x() - r.left()) / r.width(), (pos.y() - r.top()) / r.height())
 
-    def clear(self) -> None:
-        self.stroke, self.query = [], None
-        self.update()
-
-    def set_query(self, pts: np.ndarray) -> None:
-        self.query = np.asarray(pts, dtype=float)
-        self.stroke = [tuple(p) for p in self.query.tolist()]
+    def _take(self, pts: np.ndarray) -> None:
+        self.queries = [*self.queries, pts] if self.limit > 1 else [pts]
         self.update()
         self.drawn.emit()
 
+    def clear(self) -> None:
+        self.queries, self.stroke = [], []
+        self.update()
+
+    def undo(self) -> bool:
+        """Take the latest stroke away. False when there was none."""
+        if not self.queries:
+            return False
+        self.queries = self.queries[:-1]
+        self.update()
+        return True
+
+    def set_query(self, pts: np.ndarray) -> None:
+        """Replace whatever is drawn with this one stroke."""
+        self.queries = []
+        self._take(np.asarray(pts, dtype=float))
+
+    @staticmethod
+    def usable(pts: np.ndarray) -> bool:
+        """Whether there is enough of a stroke to search for: more than a dot."""
+        return len(pts) >= 2 and float(np.ptp(pts, axis=0).max()) > MIN_STROKE_EXTENT
+
+    def add_query(self, pts: np.ndarray) -> bool:
+        """Add a stroke as if it had been drawn. False when no more fit or it is only a dot."""
+        pts = np.asarray(pts, dtype=float).reshape(-1, 2)
+        if self.full or not self.usable(pts):
+            return False
+        self._take(pts)
+        return True
+
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
+        if event.button() == Qt.LeftButton and not self.full:
             self.stroke = [self._normalised(event.pos())]
             self.update()
 
@@ -628,12 +685,9 @@ class Canvas(QWidget):
     def mouseReleaseEvent(self, event):
         if event.button() != Qt.LeftButton:
             return
-        pts = np.asarray(self.stroke, dtype=float)
-        if len(pts) >= 2 and np.ptp(pts, axis=0).max() > 0.005:
-            self.query = pts
-            self.drawn.emit()
-        else:
-            self.stroke = [] if self.query is None else [tuple(p) for p in self.query.tolist()]
+        pts, self.stroke = np.asarray(self.stroke, dtype=float).reshape(-1, 2), []
+        if self.usable(pts):
+            self._take(pts)
         self.update()
 
     def paintEvent(self, event):
@@ -644,29 +698,43 @@ class Canvas(QWidget):
         p.setPen(round_pen(pal.color(QPalette.Mid), 1))
         p.setBrush(pal.color(QPalette.Base))
         p.drawRect(r)
+        shown = [] if self.limit == 1 and self.stroke else [q.tolist() for q in self.queries]
         if len(self.stroke) >= 2:
-            pts = [QPointF(r.left() + x * r.width(), r.top() + y * r.height()) for x, y in self.stroke]
+            shown.append(self.stroke)
+        for n, stroke in enumerate(shown):
+            colour = self.colours[n] if n < len(self.colours) else pal.color(QPalette.Text)
+            pts = [QPointF(r.left() + x * r.width(), r.top() + y * r.height()) for x, y in stroke]
             p.setBrush(Qt.NoBrush)
-            p.setPen(round_pen(pal.color(QPalette.Text), 2))
+            p.setPen(round_pen(colour, 2))
             p.drawPolyline(QPolygonF(pts))
             p.setPen(Qt.NoPen)
-            p.setBrush(pal.color(QPalette.Text))
+            p.setBrush(colour)
             p.drawEllipse(pts[0], 3, 3)
-        else:
-            p.setPen(pal.color(QPalette.PlaceholderText))
-            p.drawText(r, Qt.AlignCenter, "draw a stroke")
+            if n < len(self.labels):
+                p.setPen(colour)
+                p.drawText(pts[0] + QPointF(6, -5), self.labels[n])
+        p.setPen(pal.color(QPalette.PlaceholderText))
+        if not shown:
+            p.drawText(r, Qt.AlignCenter, "draw a stroke" if self.limit == 1 else f"draw up to {self.limit} strokes")
+        elif self.full:
+            p.drawText(r.adjusted(6, 4, -6, -4), Qt.AlignBottom | Qt.AlignLeft, f"{self.limit} strokes is the most")
 
 
 class SimilarPanel(QGroupBox):
-    """Drawing canvas, measure, invariances and candidate count. `changed` means: search again."""
+    """Drawing canvas, measure, invariances and candidate count. `changed` means: search again.
+
+    `strokes` is how many strokes the canvas holds at once: `drawing()` is the latest, `drawings()` all.
+    """
 
     changed = pyqtSignal()
     cleared = pyqtSignal()
 
-    def __init__(self, candidates: int = SIMILAR_CANDIDATES, ignore: similar.Invariance | None = None):
+    def __init__(
+        self, candidates: int = SIMILAR_CANDIDATES, ignore: similar.Invariance | None = None, strokes: int = 1
+    ):
         super().__init__("Find similar")
         self.timer = QTimer(self, singleShot=True, interval=DEBOUNCE_MS, timeout=self.changed.emit)
-        self.canvas = Canvas()
+        self.canvas = Canvas(strokes)
         self.canvas.drawn.connect(self.changed.emit)
         self.metric = QComboBox()
         for key, metric in similar.METRICS.items():
@@ -684,8 +752,16 @@ class SimilarPanel(QGroupBox):
             box.toggled.connect(self.changed.emit)
         self.candidate_count = QSpinBox(minimum=1000, maximum=100000, singleStep=1000, value=candidates)
         self.candidate_count.valueChanged.connect(self.timer.start)
+        self.buttons = QHBoxLayout()
+        self.own_buttons = 0
+        if strokes > 1:
+            undo_button = QPushButton("undo")
+            undo_button.setToolTip("take the latest stroke away")
+            undo_button.clicked.connect(self.undo)
+            self.buttons.addWidget(undo_button)
         clear_button = QPushButton("clear drawing")
         clear_button.clicked.connect(self.clear)
+        self.buttons.addWidget(clear_button)
         layout = QVBoxLayout(self)
         layout.addWidget(self.canvas, 1)
         form = QFormLayout()
@@ -693,11 +769,22 @@ class SimilarPanel(QGroupBox):
         form.addRow("ignore", grid)
         form.addRow("candidates", self.candidate_count)
         layout.addLayout(form)
-        layout.addWidget(clear_button)
+        layout.addLayout(self.buttons)
         self.setFixedWidth(330)
+
+    def add_button(self, text: str, clicked) -> QPushButton:
+        """A button of the caller's own in front of undo and clear, for instance to put a stroke on the canvas."""
+        button = QPushButton(text)
+        button.clicked.connect(lambda: clicked())
+        self.buttons.insertWidget(self.own_buttons, button)
+        self.own_buttons += 1
+        return button
 
     def drawing(self) -> np.ndarray | None:
         return self.canvas.query
+
+    def drawings(self) -> list[np.ndarray]:
+        return list(self.canvas.queries)
 
     def metric_key(self) -> str:
         return self.metric.currentData()
@@ -712,6 +799,10 @@ class SimilarPanel(QGroupBox):
         self.canvas.clear()
         self.cleared.emit()
 
+    def undo(self) -> None:
+        if self.canvas.undo():
+            (self.changed if self.canvas.queries else self.cleared).emit()
+
 
 @dataclass
 class SearchOutcome:
@@ -720,6 +811,7 @@ class SearchOutcome:
     metric: str
     invariance: similar.Invariance
     result: similar.Result
+    drawn: np.ndarray | None = None
 
     def ranked(self) -> list[int]:
         """Candidate indices by distance, finite distances only."""
@@ -728,23 +820,40 @@ class SearchOutcome:
     def line(self, k: int) -> lines.Line:
         return lines.line_from_frame(self.frame, self.pts, k)
 
+    def shape(self, k: int) -> np.ndarray:
+        """Candidate k as the search laid it next to the query, for when Result.cand was not kept."""
+        placed = similar.alignment(
+            self.pts[k], self.result.query, self.invariance, reversed=bool(self.result.reversed[k])
+        )
+        return placed.apply(self.pts[k])
+
 
 class _Done(QObject):
     done = pyqtSignal(int, object)
 
 
 class Searcher(QObject):
-    """Runs candidate fetch plus similarity search off the GUI thread, newest request wins."""
+    """Runs candidate fetch plus similarity search off the GUI thread, newest request wins.
+
+    `search` looks for one drawing and answers on `found` with a SearchOutcome. `search_each`
+    looks for several against the same candidates and answers on `found_each` with one
+    outcome per drawing; those come without Result.cand, which is as large as the candidate
+    set, see SearchOutcome.shape. Candidates and results are kept between requests, so a
+    request that only adds a drawing only searches for that one.
+    """
 
     found = pyqtSignal(int, object)
+    found_each = pyqtSignal(int, object)
     failed = pyqtSignal(object)
 
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
         self.jobs = ThreadPoolExecutor(max_workers=1)
         self.generation = 0
-        self.candidate_key = None
-        self.candidate_cache = None
+        self.deliver = None
+        self._candidates_key = None
+        self._candidates = None
+        self._results: dict = {}
         self._done = _Done()
         self._done.done.connect(self._on_done)
 
@@ -755,14 +864,38 @@ class Searcher(QObject):
     def search(
         self, filters: dict, sort: str, seed: int, limit: int, metric: str, inv: similar.Invariance, drawn
     ) -> int:
+        def deliver(generation: int, outcomes: list[SearchOutcome]) -> None:
+            self.found.emit(generation, outcomes[0])
+
+        return self._start(filters, sort, seed, limit, metric, inv, [drawn], True, deliver)
+
+    def search_each(
+        self, filters: dict, sort: str, seed: int, limit: int, metric: str, inv: similar.Invariance, drawings: list
+    ) -> int:
+        return self._start(filters, sort, seed, limit, metric, inv, drawings, False, self.found_each.emit)
+
+    def _start(self, filters, sort, seed, limit, metric, inv, drawings, keep_cand, deliver) -> int:
         generation = self.invalidate()
+        self.deliver = deliver
         key = (tuple(sorted(filters.items())), sort, seed, limit)
-        cached = self.candidate_cache if key == self.candidate_key else None
-        drawn = np.asarray(drawn, dtype=float).copy()
+        drawings = [np.asarray(d, dtype=float).copy() for d in drawings]
+
+        def one(drawn: np.ndarray, pts: np.ndarray) -> similar.Result:
+            result = similar.search(metric, drawn, pts, inv)
+            if not keep_cand:
+                result.cand = np.empty((0, *result.cand.shape[1:]))
+            return result
 
         def work():
-            frame, pts = cached or lines.candidates(filters, sort, seed, limit)
-            return key, frame, pts, metric, inv, similar.search(metric, drawn, pts, inv)
+            if generation != self.generation:
+                return None
+            if key != self._candidates_key:
+                self._candidates, self._results = lines.candidates(filters, sort, seed, limit), {}
+                self._candidates_key = key
+            frame, pts = self._candidates
+            wanted = [(metric, inv, keep_cand, drawn.tobytes()) for drawn in drawings]
+            self._results = {w: self._results.get(w) or one(d, pts) for w, d in zip(wanted, drawings)}
+            return [SearchOutcome(frame, pts, metric, inv, self._results[w], d) for w, d in zip(wanted, drawings)]
 
         self.jobs.submit(work).add_done_callback(lambda f: self._done.done.emit(generation, f))
         return generation
@@ -771,12 +904,11 @@ class Searcher(QObject):
         if generation != self.generation:
             return
         try:
-            key, frame, pts, metric, inv, result = future.result()
+            outcomes = future.result()
         except Exception as error:
             self.failed.emit(error)
             return
-        self.candidate_key, self.candidate_cache = key, (frame, pts)
-        self.found.emit(generation, SearchOutcome(frame, pts, metric, inv, result))
+        self.deliver(generation, outcomes)
 
     def shutdown(self) -> None:
         self.jobs.shutdown(wait=False, cancel_futures=True)
