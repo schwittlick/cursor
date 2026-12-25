@@ -4,7 +4,7 @@ import logging
 import pathlib
 import random
 import string
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 
 from cursor.bb import BoundingBox
 from cursor.collection import Collection
@@ -29,6 +29,7 @@ from cursor.timer import Timer
 
 
 SVG_PREVIEW_STROKE_MM = 0.3  # roughly a fineliner
+STEP_IMAGE, STEP_SVG, STEP_PLOT = "preview image", "svg preview", "plot file"
 
 
 class ExportConfig:
@@ -78,6 +79,7 @@ class ExportWrapper:
         auto_pen_ops: Optional[int] = None,
         acceleration: Optional[int] = None,
         travel_acceleration: Optional[int] = None,
+        on_step: Optional[Callable[[str], None]] = None,
     ):
         self.paths = paths
         self.ptype = ptype
@@ -109,6 +111,7 @@ class ExportWrapper:
         self.exp.suffix = str(suffix)
         self.exp.gcode_speed = gcode_speed
         self.exp.keep_aspect_ratio = keep_aspect_ratio
+        self.exp.on_step = on_step
 
     def fit(self):
         timer = Timer()
@@ -133,6 +136,12 @@ class Exporter:
         self.suffix: Optional[str] = None
         self.gcode_speed: Optional[int] = None
         self.keep_aspect_ratio: Optional[bool] = None
+        self.on_step: Optional[Callable[[str], None]] = None
+
+    def _step(self, name: str) -> None:
+        """Tell whoever listens which part of the export starts now: STEP_IMAGE, STEP_SVG or STEP_PLOT."""
+        if self.on_step:
+            self.on_step(name)
 
     def fit(self) -> None:
         if not self.cfg or not self.cfg.type:
@@ -291,14 +300,17 @@ class Exporter:
             return
 
         if self.cfg.export_jpg_preview:
+            self._step(STEP_IMAGE)
             self.export_jpeg_preview()
 
         if self.cfg.export_svg_preview:
+            self._step(STEP_SVG)
             self.export_svg_preview()
 
         if self.cfg.export_source:
             self.export_source()
 
+        self._step(STEP_PLOT)
         self.print_pen_move_distances(self.collection)
 
         fname = self._generate_filename()

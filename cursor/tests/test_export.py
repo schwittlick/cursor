@@ -5,7 +5,7 @@ import pytest
 from cursor.algorithm.color.copic import Color
 from cursor.collection import Collection
 from cursor.device import PlotterType
-from cursor.export import ExportConfig, Exporter, ExportWrapper
+from cursor.export import STEP_IMAGE, STEP_PLOT, STEP_SVG, ExportConfig, Exporter, ExportWrapper
 from cursor.path import Path as CursorPath
 
 
@@ -118,6 +118,31 @@ def test_exporter_run(exporter, format_type, export_method):
     with patch.object(Exporter, export_method) as mock_export:
         exporter.run()
         mock_export.assert_called()
+
+
+def test_exporter_run_tells_its_steps_in_order(exporter):
+    told = []
+    exporter.on_step = told.append
+    exporter.cfg.export_jpg_preview = exporter.cfg.export_svg_preview = True
+    with (
+        patch.object(Exporter, "export_jpeg_preview"),
+        patch.object(Exporter, "export_svg_preview"),
+        patch.object(Exporter, "_export_hpgl"),
+    ):
+        exporter.run()
+        assert told == [STEP_IMAGE, STEP_SVG, STEP_PLOT]
+        exporter.cfg.export_jpg_preview = exporter.cfg.export_svg_preview = False
+        exporter.run()
+        assert told[3:] == [STEP_PLOT]
+        exporter.on_step = None
+        exporter.run()
+        assert len(told) == 4
+
+
+def test_export_wrapper_hands_the_step_listener_on(sample_collection):
+    told = []
+    wrapper = ExportWrapper(sample_collection, PlotterType.HP_7470A_A4, 25, "test", "111", on_step=told.append)
+    assert wrapper.exp.on_step == told.append
 
 
 def test_exporter_generate_filename(exporter):

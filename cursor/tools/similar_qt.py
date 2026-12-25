@@ -4,13 +4,15 @@ FilterPanel narrows the population with range sliders and combos and reports the
 dict the fountain understands. SimilarPanel holds the drawing canvas, for one stroke or
 several, and the search settings. Searcher runs cursor.algorithm.similar against a cached
 candidate set in a worker thread, Tiles shows the matches as thumbnails, SheetPreview
-draws a Collection on a sheet with zoom and pan.
+draws a Collection on a sheet with zoom and pan, ProgressStrip shows how far background
+work has come.
 """
 
 from __future__ import annotations
 
 import datetime
 import math
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
@@ -26,8 +28,10 @@ from PyQt5.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLayout,
+    QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -49,6 +53,12 @@ DEBOUNCE_MS = 300
 MIN_STROKE_EXTENT = 0.005
 GUIDE_COLOR = QColor(225, 70, 30, 200)
 GUIDE_WIDTH = 1.4
+STROKE_WIDTH = 2.0
+HIGHLIGHT_WIDTH = 4.5
+DIMMED_ALPHA = 70
+PROGRESS_BAR_PX = 240
+PROGRESS_CLOCK_MS = 500
+ELAPSED_FROM_S = 2
 
 
 class RangeSlider(QWidget):
@@ -209,8 +219,24 @@ class FilterPanel(QGroupBox):
         self.matches.setText("" if total is None else f"{total:,} matches")
 
 
+def painter_path(points) -> QPainterPath:
+    """One open line through the points, made without a Python loop. Safe to call off the GUI thread."""
+    points = np.ascontiguousarray(points, dtype=np.float64).reshape(-1, 2)
+    path = QPainterPath()
+    if len(points):
+        polygon = QPolygonF(len(points))
+        memory = polygon.data()
+        memory.setsize(points.nbytes)
+        np.frombuffer(memory, dtype=np.float64)[:] = points.ravel()
+        path.addPolygon(polygon)
+    return path
+
+
 class SheetPreview(QWidget):
-    """A Collection in sheet millimetres on a sheet, with the plot area dashed. Wheel zooms, drag pans."""
+    """A Collection in sheet millimetres on a sheet, with the plot area dashed. Wheel zooms, drag pans.
+
+    set_turns shows the sheet turned by quarter turns: only the view, what is drawn stays as it is.
+    """
 
     def __init__(self, sheet_w: float, sheet_h: float, plot_x: float, plot_y: float, plot_w: float, plot_h: float):
         super().__init__()
@@ -220,6 +246,7 @@ class SheetPreview(QWidget):
         self.guides: list[QPainterPath] = []
         self.alpha = 255
         self.monochrome = False
+        self.turns = 0
         self.message = ""
         self.zoom = 1.0
         self.pan = QPointF(0, 0)
@@ -264,9 +291,21 @@ class SheetPreview(QWidget):
         self.message = ""
         self.update()
 
+    def show_paths(self, items: list[tuple[QColor, QPainterPath]], alpha: int = 255) -> None:
+        """Paths in plot-area millimetres made beforehand, see painter_path, each with its colour."""
+        self.items, self.alpha, self.message = list(items), alpha, ""
+        self.update()
+
     def set_monochrome(self, monochrome: bool) -> None:
         """Draw every path in black, whatever colour it carries."""
         self.monochrome = monochrome
+        self.update()
+
+    def set_turns(self, turns: int) -> None:
+        """Look at the sheet turned by this many quarter turns, counter-clockwise, about the middle of the view."""
+        for _ in range((turns - self.turns) % 4):
+            self.pan = QPointF(self.pan.y(), -self.pan.x())
+        self.turns = turns % 4
         self.update()
 
     def show_message(self, message: str, clear: bool = False) -> None:
@@ -280,10 +319,12 @@ class SheetPreview(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         p.fillRect(self.rect(), QColor(232, 232, 232))
         margin = 16
-        s = min((self.width() - 2 * margin) / self.sheet_w, (self.height() - 2 * margin) / self.sheet_h)
+        across, down = (self.sheet_h, self.sheet_w) if self.turns % 2 else (self.sheet_w, self.sheet_h)
+        s = min((self.width() - 2 * margin) / across, (self.height() - 2 * margin) / down)
 
         p.save()
         p.translate(self.width() / 2 + self.pan.x(), self.height() / 2 + self.pan.y())
+        p.rotate(-90 * self.turns)
         p.scale(s * self.zoom, -s * self.zoom)
         p.translate(-self.sheet_w / 2, -self.sheet_h / 2)
         p.setPen(Qt.NoPen)
@@ -596,6 +637,7 @@ class Canvas(QWidget):
     With `strokes` 1 a new stroke replaces the one before; with more, each new stroke is
     added until that many are there. `drawn` fires on release. `queries` holds the strokes
     in the order drawn and `query` the latest, as fractions of the frame's width and height.
+    set_highlight makes one stroke stand out from the others.
     """
 
     drawn = pyqtSignal()
@@ -607,6 +649,7 @@ class Canvas(QWidget):
         self.stroke: list[tuple[float, float]] = []
         self.colours: list[QColor] = []
         self.labels: list[str] = []
+        self.highlight: int | None = None
         self.aspect = SCREEN_ASPECT
         self.setMinimumSize(240, 135)
         self.setCursor(Qt.CrossCursor)
@@ -627,6 +670,12 @@ class Canvas(QWidget):
         """A colour and a label per stroke in the order drawn. Strokes past the list are plain."""
         self.colours, self.labels = list(colours), list(labels or [])
         self.update()
+
+    def set_highlight(self, index: int | None) -> None:
+        """Draw this stroke heavier and the others faint, None for all alike."""
+        if index != self.highlight:
+            self.highlight = index
+            self.update()
 
     def frame(self) -> QRectF:
         width = min(self.width() - 8, (self.height() - 8) / self.aspect)
@@ -701,11 +750,14 @@ class Canvas(QWidget):
         shown = [] if self.limit == 1 and self.stroke else [q.tolist() for q in self.queries]
         if len(self.stroke) >= 2:
             shown.append(self.stroke)
-        for n, stroke in enumerate(shown):
-            colour = self.colours[n] if n < len(self.colours) else pal.color(QPalette.Text)
+        marked = self.highlight if self.highlight is not None and self.highlight < len(shown) else None
+        for n, stroke in sorted(enumerate(shown), key=lambda numbered: numbered[0] == marked):
+            colour = QColor(self.colours[n] if n < len(self.colours) else pal.color(QPalette.Text))
+            if marked is not None and n != marked:
+                colour.setAlpha(DIMMED_ALPHA)
             pts = [QPointF(r.left() + x * r.width(), r.top() + y * r.height()) for x, y in stroke]
             p.setBrush(Qt.NoBrush)
-            p.setPen(round_pen(colour, 2))
+            p.setPen(round_pen(colour, HIGHLIGHT_WIDTH if n == marked else STROKE_WIDTH))
             p.drawPolyline(QPolygonF(pts))
             p.setPen(Qt.NoPen)
             p.setBrush(colour)
@@ -754,6 +806,7 @@ class SimilarPanel(QGroupBox):
         self.candidate_count.valueChanged.connect(self.timer.start)
         self.buttons = QHBoxLayout()
         self.own_buttons = 0
+        self.own_rows = 0
         if strokes > 1:
             undo_button = QPushButton("undo")
             undo_button.setToolTip("take the latest stroke away")
@@ -779,6 +832,11 @@ class SimilarPanel(QGroupBox):
         self.buttons.insertWidget(self.own_buttons, button)
         self.own_buttons += 1
         return button
+
+    def add_row(self, widget: QWidget) -> None:
+        """A widget of the caller's own right under the canvas, below those added before."""
+        self.own_rows += 1
+        self.layout().insertWidget(self.own_rows, widget)
 
     def drawing(self) -> np.ndarray | None:
         return self.canvas.query
@@ -840,22 +898,28 @@ class Searcher(QObject):
     outcome per drawing; those come without Result.cand, which is as large as the candidate
     set, see SearchOutcome.shape. Candidates and results are kept between requests, so a
     request that only adds a drawing only searches for that one.
+
+    While it works it says where it stands on `progress` (a text, how many searches are done
+    and how many there are, 0 when it cannot tell), and `idle` when nothing is left to do.
     """
 
     found = pyqtSignal(int, object)
     found_each = pyqtSignal(int, object)
     failed = pyqtSignal(object)
+    progress = pyqtSignal(str, int, int)
+    idle = pyqtSignal()
 
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
         self.jobs = ThreadPoolExecutor(max_workers=1)
         self.generation = 0
+        self.running = 0
         self.deliver = None
         self._candidates_key = None
         self._candidates = None
         self._results: dict = {}
         self._done = _Done()
-        self._done.done.connect(self._on_done)
+        self._done.done.connect(self._on_done, Qt.QueuedConnection)
 
     def invalidate(self) -> int:
         self.generation += 1
@@ -890,25 +954,93 @@ class Searcher(QObject):
             if generation != self.generation:
                 return None
             if key != self._candidates_key:
+                self.progress.emit(f"loading {limit:,} candidates", 0, 0)
                 self._candidates, self._results = lines.candidates(filters, sort, seed, limit), {}
                 self._candidates_key = key
             frame, pts = self._candidates
             wanted = [(metric, inv, keep_cand, drawn.tobytes()) for drawn in drawings]
-            self._results = {w: self._results.get(w) or one(d, pts) for w, d in zip(wanted, drawings)}
-            return [SearchOutcome(frame, pts, metric, inv, self._results[w], d) for w, d in zip(wanted, drawings)]
+            todo = len({w for w in wanted if w not in self._results})
+            found: dict = {}
+            for n, (w, drawn) in enumerate(zip(wanted, drawings)):
+                if w in found:
+                    continue
+                known = self._results.get(w)
+                if known is None:
+                    if generation != self.generation:
+                        self._results.update(found)
+                        return None
+                    done = todo - len({w for w in wanted if w not in self._results and w not in found})
+                    self.progress.emit(f"finding the relatives of stroke {n + 1}", done, todo if todo > 1 else 0)
+                    known = one(drawn, pts)
+                found[w] = known
+            self._results = found
+            return [SearchOutcome(frame, pts, metric, inv, found[w], d) for w, d in zip(wanted, drawings)]
 
+        self.running += 1
         self.jobs.submit(work).add_done_callback(lambda f: self._done.done.emit(generation, f))
         return generation
 
     def _on_done(self, generation: int, future) -> None:
-        if generation != self.generation:
-            return
-        try:
-            outcomes = future.result()
-        except Exception as error:
-            self.failed.emit(error)
-            return
-        self.deliver(generation, outcomes)
+        self.running -= 1
+        if generation == self.generation:
+            try:
+                outcomes = future.result()
+            except Exception as error:
+                self.failed.emit(error)
+            else:
+                self.deliver(generation, outcomes)
+        if not self.running:
+            self.idle.emit()
 
     def shutdown(self) -> None:
         self.jobs.shutdown(wait=False, cancel_futures=True)
+
+
+class ProgressStrip(QWidget):
+    """What is being worked on in the background: a text, a bar and how long it has taken so far.
+
+    `tell(task, text, done, total)` shows a task; with `total` 0 the bar only shows that
+    something is going on. `end(task)` takes the task away. Several tasks can be under way,
+    the one told last is the one shown, and with none the strip is hidden.
+    """
+
+    def __init__(self, bar_width: int = PROGRESS_BAR_PX):
+        super().__init__()
+        self.tasks: dict[str, tuple[str, int, int]] = {}
+        self.started: dict[str, float] = {}
+        self.label = QLabel(alignment=Qt.AlignRight | Qt.AlignVCenter)
+        self.bar = QProgressBar()
+        self.bar.setFixedWidth(bar_width)
+        self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+        self.clock = QTimer(self, interval=PROGRESS_CLOCK_MS, timeout=self._show)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.label)
+        layout.addWidget(self.bar)
+        self.hide()
+
+    def tell(self, task: str, text: str, done: int = 0, total: int = 0) -> None:
+        self.tasks.pop(task, None)
+        self.tasks[task] = (text, done, total)
+        self.started.setdefault(task, time.monotonic())
+        self._show()
+
+    def end(self, task: str) -> None:
+        self.tasks.pop(task, None)
+        self.started.pop(task, None)
+        self._show()
+
+    def _show(self) -> None:
+        if not self.tasks:
+            self.clock.stop()
+            self.hide()
+            return
+        task, (text, done, total) = next(reversed(self.tasks.items()))
+        seconds = int(time.monotonic() - self.started[task])
+        self.label.setText(f"{text} · {seconds // 60}:{seconds % 60:02d}" if seconds >= ELAPSED_FROM_S else text)
+        self.bar.setRange(0, max(total, 0))
+        if total > 0:
+            self.bar.setValue(min(max(done, 0), total))
+        self.show()
+        if not self.clock.isActive():
+            self.clock.start()

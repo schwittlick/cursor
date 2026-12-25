@@ -1,6 +1,7 @@
 """The widgets compositions search the fountain with: the drawing canvas and the searcher."""
 
 import os
+import threading
 import time
 
 import numpy as np
@@ -93,6 +94,85 @@ def test_panel_undo_searches_again_until_nothing_is_left(app):
     assert not [b for b in single.findChildren(QtWidgets.QPushButton) if "undo" in b.text()]
 
 
+def _pixels(widget) -> np.ndarray:
+    image = widget.grab().toImage().convertToFormat(QtGui.QImage.Format_RGB32)
+    bits = image.bits()
+    bits.setsize(image.byteCount())
+    return np.frombuffer(bits, np.uint8).reshape(image.height(), image.width(), 4)[:, :, 2::-1].astype(int)
+
+
+def _box(mask: np.ndarray) -> tuple[int, int, float]:
+    """Width and height of the box around the pixels picked out, and the x of its middle."""
+    ys, xs = np.nonzero(mask)
+    return int(np.ptp(xs)), int(np.ptp(ys)), float(xs.min() + xs.max()) / 2
+
+
+def test_canvas_makes_one_stroke_stand_out(app):
+    canvas = similar_qt.Canvas(strokes=3)
+    canvas.resize(320, 200)
+    canvas.add_query(np.array(_stroke(0.0)))
+    canvas.add_query(np.array(_stroke(0.3)))
+    canvas.set_colours([QtGui.QColor(200, 0, 0), QtGui.QColor(0, 0, 200)])
+
+    def red(rgb):
+        return (rgb[:, :, 0] > 150) & (rgb[:, :, 1] < 90) & (rgb[:, :, 2] < 90)
+
+    def blue(rgb):
+        return (rgb[:, :, 2] > 150) & (rgb[:, :, 0] < 90) & (rgb[:, :, 1] < 90)
+
+    plain = _pixels(canvas)
+    canvas.set_highlight(0)
+    marked = _pixels(canvas)
+    assert red(marked).sum() > 1.5 * red(plain).sum()
+    assert blue(marked).sum() < 0.5 * blue(plain).sum()
+    canvas.set_highlight(7)
+    assert (_pixels(canvas) == plain).all()
+    canvas.set_highlight(None)
+    assert (_pixels(canvas) == plain).all()
+
+
+def test_preview_turns_the_view_about_its_middle(app):
+    preview = similar_qt.SheetPreview(400, 200, 20, 20, 360, 160)
+    preview.resize(600, 600)
+    preview.set_guides([[(0, 0), (300, 0)]])
+
+    def sheet(rgb):
+        return rgb.min(axis=2) > 250
+
+    def guide(rgb):
+        return (rgb[:, :, 0] > 180) & (rgb[:, :, 2] < 120)
+
+    flat = _pixels(preview)
+    w, h, _ = _box(sheet(flat))
+    assert w > 1.8 * h
+    w, h, _ = _box(guide(flat))
+    assert w > 10 * max(h, 1)
+
+    for turns, origin_on_the_right in ((1, True), (3, False)):
+        preview.set_turns(turns)
+        turned = _pixels(preview)
+        w, h, _ = _box(sheet(turned))
+        assert h > 1.8 * w
+        w, h, middle = _box(guide(turned))
+        assert h > 10 * max(w, 1) and (middle > 300) == origin_on_the_right
+
+    preview.set_turns(4)
+    assert preview.turns == 0 and (_pixels(preview) == flat).all()
+    preview.pan = QtCore.QPointF(10, 0)
+    preview.set_turns(1)
+    assert preview.pan == QtCore.QPointF(0, -10)
+    preview.set_turns(0)
+    assert preview.pan == QtCore.QPointF(10, 0)
+
+
+def test_panel_takes_rows_under_the_canvas(app):
+    panel = similar_qt.SimilarPanel(strokes=2)
+    first, second = QtWidgets.QLabel("a"), QtWidgets.QLabel("b")
+    panel.add_row(first)
+    panel.add_row(second)
+    assert [panel.layout().itemAt(n).widget() for n in range(3)] == [panel.canvas, first, second]
+
+
 def test_panel_takes_a_button_of_the_callers_own(app):
     panel = similar_qt.SimilarPanel(strokes=2)
     button = panel.add_button("add a random line", lambda: panel.canvas.add_query(np.array(_stroke(0.0))))
@@ -175,3 +255,89 @@ def test_searcher_single_search_keeps_the_placed_candidates_and_newest_wins(app,
     assert outcome.result.cand.shape == fountain.pts.shape and np.array_equal(outcome.drawn, b)
     assert outcome.ranked()[0] == int(outcome.result.order[0])
     searcher.shutdown()
+
+
+def test_searcher_says_how_far_it_is_and_when_nothing_is_left(app, monkeypatch):
+    _Fountain(monkeypatch)
+    searcher = similar_qt.Searcher()
+    answers, told, idle = [], [], []
+    searcher.found_each.connect(lambda generation, outcomes: answers.append(outcomes))
+    searcher.progress.connect(lambda text, done, total: told.append((text, done, total)))
+    searcher.idle.connect(lambda: idle.append(len(answers)))
+    a, b, c = (np.array(_stroke(shift)) * (1.0, 1.0 + shift) for shift in (0.0, 0.1, 0.2))
+
+    searcher.search_each({}, "random", 1, 30, "shape", INV, [a])
+    _wait(app, idle, 1)
+    assert told == [("loading 30 candidates", 0, 0), ("finding the relatives of stroke 1", 0, 0)]
+    assert idle == [1] and searcher.running == 0
+
+    told.clear()
+    searcher.search_each({}, "random", 1, 30, "shape", INV, [a, b, c])
+    _wait(app, idle, 2)
+    assert told == [("finding the relatives of stroke 2", 0, 2), ("finding the relatives of stroke 3", 1, 2)]
+    assert idle == [1, 2]
+    searcher.shutdown()
+
+
+def test_searcher_stops_between_strokes_when_newer_work_waits(app, monkeypatch):
+    fountain = _Fountain(monkeypatch)
+    counted = similar.search
+    started, go = threading.Event(), threading.Event()
+
+    def held(metric, drawn, pts, inv):
+        started.set()
+        go.wait(5)
+        return counted(metric, drawn, pts, inv)
+
+    monkeypatch.setattr(similar, "search", held)
+    searcher = similar_qt.Searcher()
+    answers, idle = [], []
+    searcher.found_each.connect(lambda generation, outcomes: answers.append(outcomes))
+    searcher.idle.connect(lambda: idle.append(len(answers)))
+    a, b, c = (np.array(_stroke(shift)) * (1.0, 1.0 + shift) for shift in (0.0, 0.1, 0.2))
+
+    searcher.search_each({}, "random", 1, 30, "shape", INV, [a, b, c])
+    assert started.wait(5)
+    searcher.search_each({}, "random", 1, 30, "shape", INV, [a])
+    go.set()
+    _wait(app, idle, 1)
+    assert fountain.searched == 1 and len(answers) == 1 and len(answers[0]) == 1
+    assert np.array_equal(answers[0][0].drawn, a)
+    searcher.shutdown()
+
+
+def test_preview_shows_paths_made_from_arrays(app):
+    points = np.array([[0.0, 0.0], [300.0, 0.0], [300.0, 100.0]])
+    path = similar_qt.painter_path(points)
+    assert [[path.elementAt(n).x, path.elementAt(n).y] for n in range(path.elementCount())] == points.tolist()
+    assert similar_qt.painter_path(np.empty((0, 2))).isEmpty()
+    assert similar_qt.painter_path([(1, 2), (3, 4)]).elementCount() == 2
+
+    preview = similar_qt.SheetPreview(400, 200, 20, 20, 360, 160)
+    preview.resize(600, 600)
+    preview.show_message("nothing yet")
+    preview.show_paths([(QtGui.QColor(0, 0, 255), path)])
+    assert preview.message == "" and preview.alpha == 255
+    rgb = _pixels(preview)
+    w, h, _ = _box((rgb[:, :, 2] > 200) & (rgb[:, :, 0] < 80))
+    assert 2.6 * h < w < 3.4 * h
+
+
+def test_progress_strip_shows_the_task_told_last_and_hides_without_one(app):
+    strip = similar_qt.ProgressStrip()
+    assert strip.isHidden()
+    strip.tell("search", "loading candidates")
+    assert not strip.isHidden() and strip.label.text() == "loading candidates"
+    assert (strip.bar.minimum(), strip.bar.maximum()) == (0, 0)
+    strip.tell("stack", "fetching lines", 400, 1200)
+    assert strip.label.text() == "fetching lines" and (strip.bar.value(), strip.bar.maximum()) == (400, 1200)
+    strip.tell("stack", "fetching lines", 5000, 1200)
+    assert strip.bar.value() == 1200
+    strip.end("stack")
+    assert strip.label.text() == "loading candidates" and strip.bar.maximum() == 0
+    strip.started["search"] -= 75
+    strip.tell("search", "loading candidates")
+    assert strip.label.text() == "loading candidates · 1:15"
+    strip.end("search")
+    strip.end("search")
+    assert strip.isHidden() and not strip.clock.isActive()
